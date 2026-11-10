@@ -1,6 +1,7 @@
 const Feedback = require('../models/Feedback');
 const Event = require('../models/Event');
 const Registration = require('../models/Registration');
+const { getPagination, isValidObjectId } = require('../utils/validation');
 
 // @desc    Submit feedback for an event
 // @route   POST /api/feedback
@@ -62,9 +63,12 @@ exports.submitFeedback = async (req, res) => {
     });
   } catch (error) {
     console.error('Submit feedback error:', error);
+    if (error.name === 'ValidationError' || error.code === 11000) {
+      return res.status(400).json({ success: false, message: 'Please provide valid feedback details' });
+    }
     res.status(500).json({
       success: false,
-      message: error.message || 'Error submitting feedback'
+      message: 'Unable to submit feedback'
     });
   }
 };
@@ -75,7 +79,10 @@ exports.submitFeedback = async (req, res) => {
 exports.getEventFeedback = async (req, res) => {
   try {
     const { eventId } = req.params;
-    const { page = 1, limit = 10 } = req.query;
+    if (!isValidObjectId(eventId)) {
+      return res.status(400).json({ success: false, message: 'Invalid event id' });
+    }
+    const { page, limit } = getPagination(req.query.page, req.query.limit, 50);
 
     const feedback = await Feedback.find({ 
       event: eventId,
@@ -135,6 +142,9 @@ exports.getUserFeedback = async (req, res) => {
 // @access  Private
 exports.updateFeedback = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid feedback id' });
+    }
     let feedback = await Feedback.findById(req.params.id);
 
     if (!feedback) {
@@ -159,6 +169,7 @@ exports.updateFeedback = async (req, res) => {
       { rating, comment, isApproved: false }, // Reset approval on edit
       { new: true, runValidators: true }
     ).populate('user', 'firstName lastName profilePicture');
+    await Feedback.calculateAverageRating(feedback.event);
 
     res.status(200).json({
       success: true,
@@ -179,6 +190,9 @@ exports.updateFeedback = async (req, res) => {
 // @access  Private
 exports.deleteFeedback = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid feedback id' });
+    }
     const feedback = await Feedback.findById(req.params.id);
 
     if (!feedback) {
@@ -197,6 +211,7 @@ exports.deleteFeedback = async (req, res) => {
     }
 
     await feedback.deleteOne();
+    await Feedback.calculateAverageRating(feedback.event);
 
     res.status(200).json({
       success: true,
@@ -216,6 +231,22 @@ exports.deleteFeedback = async (req, res) => {
 // @access  Private/Admin
 exports.approveFeedback = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid feedback id' });
+    }
+
+    const existingFeedback = await Feedback.findById(req.params.id).select('event');
+    if (!existingFeedback) {
+      return res.status(404).json({ success: false, message: 'Feedback not found' });
+    }
+
+    if (req.user.role !== 'admin') {
+      const event = await Event.findById(existingFeedback.event).select('organizerId');
+      if (!event || event.organizerId.toString() !== req.user.id) {
+        return res.status(403).json({ success: false, message: 'Not authorized to approve this feedback' });
+      }
+    }
+
     const feedback = await Feedback.findByIdAndUpdate(
       req.params.id,
       { isApproved: true },
@@ -228,6 +259,8 @@ exports.approveFeedback = async (req, res) => {
         message: 'Feedback not found'
       });
     }
+
+    await Feedback.calculateAverageRating(feedback.event);
 
     res.status(200).json({
       success: true,

@@ -10,10 +10,11 @@ const {
 } = require('../controllers/user.controller');
 const { protect } = require('../middleware/auth.middleware');
 const upload = require('../middleware/upload.middleware');
+const { handleMulterError, validateUploadedFiles } = upload;
 
 // All routes are protected
 router.get('/profile', protect, getUserProfile);
-router.put('/profile', protect, upload.single('profilePicture'), updateUserProfile);
+router.put('/profile', protect, upload.single('profilePicture'), handleMulterError, validateUploadedFiles, updateUserProfile);
 router.delete('/profile', protect, deleteUser);
 
 // Favorite events

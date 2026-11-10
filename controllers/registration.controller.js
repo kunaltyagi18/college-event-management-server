@@ -1,6 +1,7 @@
 const Registration = require('../models/Registration');
 const Event = require('../models/Event');
 const User = require('../models/User');
+const { isValidObjectId } = require('../utils/validation');
 
 // @desc    Register for an event
 // @route   POST /api/registrations
@@ -8,6 +9,13 @@ const User = require('../models/User');
 exports.registerForEvent = async (req, res) => {
   try {
     const { eventId, firstName, lastName, email, phone, studentId, department, year, specialRequirements } = req.body;
+
+    if (!isValidObjectId(eventId)) {
+      return res.status(400).json({ success: false, message: 'Invalid event id' });
+    }
+    if (!phone || !studentId || !department || !year) {
+      return res.status(400).json({ success: false, message: 'Phone, student ID, department, and year are required' });
+    }
 
     // Check if event exists
     const event = await Event.findById(eventId);
@@ -18,11 +26,18 @@ exports.registerForEvent = async (req, res) => {
       });
     }
 
-    // Check if event is full
-    if (event.attendees >= event.maxAttendees) {
+    if (['cancelled', 'completed'].includes(event.status)) {
       return res.status(400).json({
         success: false,
-        message: 'Event is full'
+        message: 'Registration is closed for this event'
+      });
+    }
+
+    // Paid registrations must not be marked confirmed before a payment gateway exists.
+    if (event.price > 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Paid event registration is not available yet'
       });
     }
 
@@ -39,31 +54,52 @@ exports.registerForEvent = async (req, res) => {
       });
     }
 
-    // Create registration
-    const registration = await Registration.create({
-      event: eventId,
-      user: req.user.id,
-      firstName,
-      lastName,
-      email,
-      phone,
-      studentId,
-      department,
-      year,
-      specialRequirements,
-      paymentAmount: event.price,
-      paymentStatus: event.price > 0 ? 'pending' : 'not_required'
-    });
+    // Reserve a seat atomically so simultaneous requests cannot exceed capacity.
+    const reservedEvent = await Event.findOneAndUpdate(
+      {
+        _id: eventId,
+        status: { $nin: ['cancelled', 'completed'] },
+        $expr: { $lt: ['$attendees', '$maxAttendees'] }
+      },
+      { $inc: { attendees: 1 }, $addToSet: { registeredUsers: req.user.id } },
+      { new: true }
+    );
 
-    // Update event attendees count and registered users
-    event.attendees += 1;
-    event.registeredUsers.push(req.user.id);
-    await event.save();
+    if (!reservedEvent) {
+      return res.status(400).json({ success: false, message: 'Event is full or registration is closed' });
+    }
 
-    // Update user's registered events
-    await User.findByIdAndUpdate(req.user.id, {
-      $push: { eventsRegistered: eventId }
-    });
+    let registration;
+    try {
+      registration = await Registration.create({
+        event: eventId,
+        user: req.user.id,
+        firstName: req.user.firstName || firstName,
+        lastName: req.user.lastName || lastName,
+        email: req.user.email || email,
+        phone,
+        studentId,
+        department,
+        year,
+        specialRequirements,
+        registrationStatus: 'confirmed',
+        paymentAmount: 0,
+        paymentStatus: 'not_required'
+      });
+
+      await User.findByIdAndUpdate(req.user.id, {
+        $addToSet: { eventsRegistered: eventId }
+      });
+    } catch (error) {
+      if (registration?._id) {
+        await Registration.deleteOne({ _id: registration._id });
+      }
+      await Event.findByIdAndUpdate(eventId, {
+        $inc: { attendees: -1 },
+        $pull: { registeredUsers: req.user.id }
+      });
+      throw error;
+    }
 
     // Populate registration data
     await registration.populate('event', 'title date time location organizer price');
@@ -126,6 +162,9 @@ exports.getUserRegistrations = async (req, res) => {
 // @access  Private
 exports.checkRegistration = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.eventId)) {
+      return res.status(400).json({ success: false, message: 'Invalid event id' });
+    }
     const registration = await Registration.findOne({
       event: req.params.eventId,
       user: req.user.id
@@ -150,6 +189,9 @@ exports.checkRegistration = async (req, res) => {
 // @access  Private
 exports.getEventRegistrations = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.eventId)) {
+      return res.status(400).json({ success: false, message: 'Invalid event id' });
+    }
     const event = await Event.findById(req.params.eventId);
 
     if (!event) {
@@ -190,6 +232,9 @@ exports.getEventRegistrations = async (req, res) => {
 // @access  Private
 exports.updateRegistration = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid registration id' });
+    }
     let registration = await Registration.findById(req.params.id);
 
     if (!registration) {
@@ -207,9 +252,14 @@ exports.updateRegistration = async (req, res) => {
       });
     }
 
+    const allowedUpdates = {};
+    ['phone', 'studentId', 'department', 'year', 'specialRequirements'].forEach((field) => {
+      if (req.body[field] !== undefined) allowedUpdates[field] = req.body[field];
+    });
+
     registration = await Registration.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      allowedUpdates,
       { new: true, runValidators: true }
     ).populate('event', 'title date time location');
 
@@ -232,6 +282,9 @@ exports.updateRegistration = async (req, res) => {
 // @access  Private
 exports.cancelRegistration = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid registration id' });
+    }
     const registration = await Registration.findById(req.params.id);
 
     if (!registration) {
@@ -249,14 +302,16 @@ exports.cancelRegistration = async (req, res) => {
       });
     }
 
-    // Update event attendees count
+    const registeredUserId = registration.user;
+
+    // Update event attendees count for the actual registrant, not the admin who may cancel it.
     await Event.findByIdAndUpdate(registration.event, {
       $inc: { attendees: -1 },
-      $pull: { registeredUsers: req.user.id }
+      $pull: { registeredUsers: registeredUserId }
     });
 
     // Update user's registered events
-    await User.findByIdAndUpdate(req.user.id, {
+    await User.findByIdAndUpdate(registeredUserId, {
       $pull: { eventsRegistered: registration.event }
     });
 

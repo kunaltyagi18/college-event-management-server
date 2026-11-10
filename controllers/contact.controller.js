@@ -1,4 +1,5 @@
 const Contact = require('../models/Contact');
+const { getPagination, isValidObjectId } = require('../utils/validation');
 
 // @desc    Submit contact form
 // @route   POST /api/contact
@@ -59,10 +60,12 @@ exports.submitContact = async (req, res) => {
     });
   } catch (error) {
     console.error('Contact submission error:', error);
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: 'Please provide valid contact details' });
+    }
     res.status(500).json({
       success: false,
-      message: 'Failed to submit contact form. Please try again later.',
-      error: process.env.NODE_ENV === 'development' ? error.message : undefined
+      message: 'Failed to submit contact form. Please try again later.'
     });
   }
 };
@@ -72,7 +75,8 @@ exports.submitContact = async (req, res) => {
 // @access  Private/Admin
 exports.getAllContacts = async (req, res) => {
   try {
-    const { status, page = 1, limit = 20 } = req.query;
+    const { status } = req.query;
+    const { page, limit } = getPagination(req.query.page, req.query.limit, 50);
 
     const query = {};
     if (status) query.status = status;
@@ -106,6 +110,9 @@ exports.getAllContacts = async (req, res) => {
 // @access  Private/Admin
 exports.getContactById = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid contact id' });
+    }
     const contact = await Contact.findById(req.params.id)
       .populate('userId', 'firstName lastName email phone');
 
@@ -134,7 +141,17 @@ exports.getContactById = async (req, res) => {
 // @access  Private/Admin
 exports.updateContactStatus = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid contact id' });
+    }
     const { status, replyMessage } = req.body;
+    const allowedStatuses = ['pending', 'read', 'replied', 'archived'];
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid contact status' });
+    }
+    if (replyMessage !== undefined && String(replyMessage).length > 2000) {
+      return res.status(400).json({ success: false, message: 'Reply message cannot exceed 2000 characters' });
+    }
 
     const contact = await Contact.findByIdAndUpdate(
       req.params.id,
@@ -160,6 +177,9 @@ exports.updateContactStatus = async (req, res) => {
     });
   } catch (error) {
     console.error('Update contact error:', error);
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: 'Please provide valid contact details' });
+    }
     res.status(500).json({
       success: false,
       message: 'Error updating contact'
@@ -172,6 +192,9 @@ exports.updateContactStatus = async (req, res) => {
 // @access  Private/Admin
 exports.deleteContact = async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid contact id' });
+    }
     const contact = await Contact.findById(req.params.id);
 
     if (!contact) {

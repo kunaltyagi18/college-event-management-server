@@ -46,7 +46,7 @@ const eventSchema = new mongoose.Schema({
   },
   galleryImage: {
     type: String,
-    default: 'https://images.pexels.com/photos/1190297/pexels-photo-1190297.jpeg?auto=compress&cs=tinysrgb&w=800'
+    default: ''
   },
   attendees: {
     type: Number,

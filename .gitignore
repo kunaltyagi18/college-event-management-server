@@ -1,7 +1,5 @@
-cat > .gitignore << EOF
 node_modules/
 .env
 uploads/*
 !uploads/.gitkeep
 *.log
-EOF

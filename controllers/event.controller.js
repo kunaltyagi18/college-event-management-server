@@ -1,15 +1,75 @@
 const Event = require('../models/Event');
 const Registration = require('../models/Registration');
+const Feedback = require('../models/Feedback');
+const User = require('../models/User');
+const mongoose = require('mongoose');
+const fs = require('fs');
+const path = require('path');
+
+const uploadRoot = path.resolve(__dirname, '..', 'uploads');
+const cleanupUploadedFiles = (files = {}) => {
+  Object.values(files).flat().forEach((file) => {
+    if (file?.path) fs.unlink(file.path, () => {});
+  });
+};
+
+const getManagedUploadPath = (fileUrl) => {
+  if (!fileUrl || typeof fileUrl !== 'string') return null;
+  try {
+    const pathname = new URL(fileUrl).pathname;
+    if (!pathname.startsWith('/uploads/')) return null;
+    const filePath = path.resolve(uploadRoot, path.basename(pathname));
+    return filePath.startsWith(`${uploadRoot}${path.sep}`) ? filePath : null;
+  } catch {
+    return null;
+  }
+};
+
+const removeManagedUpload = (fileUrl) => {
+  const filePath = getManagedUploadPath(fileUrl);
+  if (filePath) fs.unlink(filePath, () => {});
+};
+
+const EVENT_FIELDS = [
+  'title', 'description', 'category', 'date', 'time', 'location', 'organizer',
+  'maxAttendees', 'price', 'contactEmail', 'contactPhone'
+];
+
+const parseArray = (value) => {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const pickEventFields = (body = {}) => {
+  const data = {};
+  EVENT_FIELDS.forEach((field) => {
+    if (body[field] !== undefined) data[field] = body[field];
+  });
+  ['requirements', 'tags'].forEach((field) => {
+    const parsed = parseArray(body[field]);
+    if (parsed !== undefined) data[field] = parsed;
+  });
+  return data;
+};
+
+const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const getPagination = (page, limit) => ({
+  page: Math.max(1, Number.parseInt(page, 10) || 1),
+  limit: Math.min(50, Math.max(1, Number.parseInt(limit, 10) || 50)),
+});
 
 // @desc    Create a new event
 // @route   POST /api/events
 // @access  Private
 exports.createEvent = async (req, res) => {
   try {
-    const eventData = {
-      ...req.body,
-      organizerId: req.user.id
-    };
+    const eventData = { ...pickEventFields(req.body), organizerId: req.user.id };
 
     // Handle BOTH images - eventImage and galleryImage
     if (req.files) {
@@ -27,23 +87,6 @@ exports.createEvent = async (req, res) => {
       }
     }
 
-    // Parse arrays if they come as strings
-    if (typeof req.body.requirements === 'string') {
-      try {
-        eventData.requirements = JSON.parse(req.body.requirements);
-      } catch (e) {
-        eventData.requirements = [];
-      }
-    }
-    
-    if (typeof req.body.tags === 'string') {
-      try {
-        eventData.tags = JSON.parse(req.body.tags);
-      } catch (e) {
-        eventData.tags = [];
-      }
-    }
-
     const event = await Event.create(eventData);
 
     res.status(201).json({
@@ -52,10 +95,14 @@ exports.createEvent = async (req, res) => {
       event
     });
   } catch (error) {
+    cleanupUploadedFiles(req.files);
     console.error('Create event error:', error);
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: 'Please provide valid event details' });
+    }
     res.status(500).json({
       success: false,
-      message: error.message || 'Error creating event'
+      message: 'Unable to create event'
     });
   }
 };
@@ -65,7 +112,8 @@ exports.createEvent = async (req, res) => {
 // @access  Public
 exports.getAllEvents = async (req, res) => {
   try {
-    const { category, search, page = 1, limit = 10, status } = req.query;
+    const { category, search, status } = req.query;
+    const { page, limit } = getPagination(req.query.page, req.query.limit);
 
     const query = {};
 
@@ -83,14 +131,20 @@ exports.getAllEvents = async (req, res) => {
 
     // Search by title or description
     if (search) {
+      const safeSearch = escapeRegex(String(search).trim().slice(0, 100));
       query.$or = [
-        { title: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } }
+        { title: { $regex: safeSearch, $options: 'i' } },
+        { description: { $regex: safeSearch, $options: 'i' } },
+        { location: { $regex: safeSearch, $options: 'i' } },
+        { category: { $regex: safeSearch, $options: 'i' } },
+        { organizer: { $regex: safeSearch, $options: 'i' } },
+        { tags: { $regex: safeSearch, $options: 'i' } },
       ];
     }
 
     const events = await Event.find(query)
-      .populate('organizerId', 'firstName lastName email profilePicture')
+      .select('-registeredUsers')
+      .populate('organizerId', 'firstName lastName profilePicture')
       .sort({ date: 1, createdAt: -1 })
       .limit(limit * 1)
       .skip((page - 1) * limit);
@@ -113,14 +167,47 @@ exports.getAllEvents = async (req, res) => {
   }
 };
 
+// @desc    Get events managed by the current admin/organizer
+// @route   GET /api/events/manage
+// @access  Private/Admin/Organizer
+exports.getManagedEvents = async (req, res) => {
+  try {
+    const { page, limit } = getPagination(req.query.page, req.query.limit);
+    const query = req.user.role === 'admin' ? {} : { organizerId: req.user.id };
+    if (req.query.status) query.status = req.query.status;
+
+    const events = await Event.find(query)
+      .select('-registeredUsers')
+      .populate('organizerId', 'firstName lastName email')
+      .sort({ date: 1, createdAt: -1 })
+      .limit(limit)
+      .skip((page - 1) * limit);
+    const count = await Event.countDocuments(query);
+
+    res.status(200).json({
+      success: true,
+      count,
+      totalPages: Math.ceil(count / limit),
+      currentPage: page,
+      events,
+    });
+  } catch (error) {
+    console.error('Get managed events error:', error);
+    res.status(500).json({ success: false, message: 'Error fetching managed events' });
+  }
+};
+
 // @desc    Get single event by ID
 // @route   GET /api/events/:id
 // @access  Public
 exports.getEventById = async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid event id' });
+    }
     const event = await Event.findById(req.params.id)
-      .populate('organizerId', 'firstName lastName email profilePicture')
-      .populate('registeredUsers', 'firstName lastName email');
+      .select('-registeredUsers')
+      .populate('organizerId', 'firstName lastName profilePicture');
 
     if (!event) {
       return res.status(404).json({
@@ -150,21 +237,25 @@ exports.updateEvent = async (req, res) => {
     let event = await Event.findById(req.params.id);
 
     if (!event) {
+      cleanupUploadedFiles(req.files);
       return res.status(404).json({
         success: false,
         message: 'Event not found'
       });
     }
 
-    // Check if user is the organizer
-    if (event.organizerId.toString() !== req.user.id && req.user.role !== 'admin') {
+    // Only admins can manage any event; organizers can manage their own events.
+    if (req.user.role !== 'admin' && (req.user.role !== 'organizer' || event.organizerId.toString() !== req.user.id)) {
+      cleanupUploadedFiles(req.files);
       return res.status(403).json({
         success: false,
         message: 'Not authorized to update this event'
       });
     }
 
-    const updateData = { ...req.body };
+    const updateData = pickEventFields(req.body);
+    const previousImage = event.image;
+    const previousGalleryImage = event.galleryImage;
 
     // Handle image updates
     if (req.files) {
@@ -180,23 +271,6 @@ exports.updateEvent = async (req, res) => {
       }
     }
 
-    // Parse arrays if they come as strings
-    if (typeof req.body.requirements === 'string') {
-      try {
-        updateData.requirements = JSON.parse(req.body.requirements);
-      } catch (e) {
-        updateData.requirements = event.requirements;
-      }
-    }
-    
-    if (typeof req.body.tags === 'string') {
-      try {
-        updateData.tags = JSON.parse(req.body.tags);
-      } catch (e) {
-        updateData.tags = event.tags;
-      }
-    }
-
     event = await Event.findByIdAndUpdate(
       req.params.id,
       updateData,
@@ -208,11 +282,18 @@ exports.updateEvent = async (req, res) => {
       message: 'Event updated successfully',
       event
     });
+
+    if (updateData.image && updateData.image !== previousImage) removeManagedUpload(previousImage);
+    if (updateData.galleryImage && updateData.galleryImage !== previousGalleryImage) removeManagedUpload(previousGalleryImage);
   } catch (error) {
+    cleanupUploadedFiles(req.files);
     console.error('Update event error:', error);
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: 'Please provide valid event details' });
+    }
     res.status(500).json({
       success: false,
-      message: error.message || 'Error updating event'
+      message: 'Unable to update event'
     });
   }
 };
@@ -222,6 +303,9 @@ exports.updateEvent = async (req, res) => {
 // @access  Private
 exports.deleteEvent = async (req, res) => {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid event id' });
+    }
     const event = await Event.findById(req.params.id);
 
     if (!event) {
@@ -231,8 +315,8 @@ exports.deleteEvent = async (req, res) => {
       });
     }
 
-    // Check if user is the organizer or admin
-    if (event.organizerId.toString() !== req.user.id && req.user.role !== 'admin') {
+    // Only admins can manage any event; organizers can manage their own events.
+    if (req.user.role !== 'admin' && (req.user.role !== 'organizer' || event.organizerId.toString() !== req.user.id)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to delete this event'
@@ -241,8 +325,18 @@ exports.deleteEvent = async (req, res) => {
 
     // Delete all registrations for this event
     await Registration.deleteMany({ event: req.params.id });
+    await Feedback.deleteMany({ event: req.params.id });
+    await User.updateMany({}, {
+      $pull: {
+        eventsRegistered: req.params.id,
+        eventsAttended: req.params.id,
+        favoriteEvents: req.params.id,
+      },
+    });
 
     await event.deleteOne();
+    removeManagedUpload(event.image);
+    removeManagedUpload(event.galleryImage);
 
     res.status(200).json({
       success: true,
@@ -266,7 +360,8 @@ exports.getFeaturedEvents = async (req, res) => {
       featured: true, 
       status: { $ne: 'cancelled' } 
     })
-      .populate('organizerId', 'firstName lastName email')
+      .select('-registeredUsers')
+      .populate('organizerId', 'firstName lastName profilePicture')
       .sort({ date: 1 })
       .limit(6);
 
@@ -289,7 +384,7 @@ exports.getFeaturedEvents = async (req, res) => {
 // @access  Public
 exports.searchEvents = async (req, res) => {
   try {
-    const { q } = req.query;
+    const q = String(req.query.q || '').trim().slice(0, 100);
 
     if (!q) {
       return res.status(400).json({
@@ -298,21 +393,41 @@ exports.searchEvents = async (req, res) => {
       });
     }
 
+    const safeQuery = escapeRegex(q);
+    const { page, limit } = getPagination(req.query.page, req.query.limit);
     const events = await Event.find({
       $or: [
-        { title: { $regex: q, $options: 'i' } },
-        { description: { $regex: q, $options: 'i' } },
-        { category: { $regex: q, $options: 'i' } },
-        { location: { $regex: q, $options: 'i' } }
+        { title: { $regex: safeQuery, $options: 'i' } },
+        { description: { $regex: safeQuery, $options: 'i' } },
+        { category: { $regex: safeQuery, $options: 'i' } },
+        { location: { $regex: safeQuery, $options: 'i' } },
+        { organizer: { $regex: safeQuery, $options: 'i' } },
+        { tags: { $regex: safeQuery, $options: 'i' } }
       ],
       status: { $ne: 'cancelled' }
     })
-      .populate('organizerId', 'firstName lastName email')
-      .sort({ date: 1 });
+      .select('-registeredUsers')
+      .populate('organizerId', 'firstName lastName profilePicture')
+      .sort({ date: 1 })
+      .limit(limit)
+      .skip((page - 1) * limit);
+    const count = await Event.countDocuments({
+      $or: [
+        { title: { $regex: safeQuery, $options: 'i' } },
+        { description: { $regex: safeQuery, $options: 'i' } },
+        { category: { $regex: safeQuery, $options: 'i' } },
+        { location: { $regex: safeQuery, $options: 'i' } },
+        { organizer: { $regex: safeQuery, $options: 'i' } },
+        { tags: { $regex: safeQuery, $options: 'i' } },
+      ],
+      status: { $ne: 'cancelled' },
+    });
 
     res.status(200).json({
       success: true,
-      count: events.length,
+      count,
+      totalPages: Math.ceil(count / limit),
+      currentPage: page,
       events
     });
   } catch (error) {
